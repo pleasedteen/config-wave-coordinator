@@ -8,8 +8,10 @@
 4. 暂停 / 续发 / 回退：受理后先停开新批，查清已发操作结果再处理；
 5. 每次“发起切换”前先持久化意图，发布端重启后凭意图与夹具实际版本
    对账补做，补做仍计入原批；暂停/回退请求同样持久化，重启不丢失；
-6. 回退按已执行批次逆序、沿每个服务实际走过的路径反向切回，切换次数
-   不超过受理发布时确认的上限。
+6. 回退在受理后从**查明的实际生效状态**出发，沿 allowed_jumps 的显式
+   方向、在回退切换限额内找最短兼容路径；可以使用前向未走过的过渡版本
+   或额外的服务切换；每步切换按实际生效记账，发布端重启后从实际状态
+   接着执行，不会重复计数。
 """
 
 import json
@@ -24,6 +26,8 @@ from .client import LostResponse, ServiceError, request
 from .store import JsonStore
 
 TICK_SECONDS = 0.1
+RETRY_SECONDS = 1.0        # 回退切换无回执时的补发重试窗口
+MAX_STEP_ATTEMPTS = 5      # 同一回退步补发上限，超过即判失败，避免无限重试
 
 
 def _initial_state():
@@ -74,7 +78,11 @@ class Orchestrator:
 
     # ---------- 对外受理接口 ----------
     def submit_plan(self, spec, max_batches, max_rollback_switches):
-        plan = planner.build_plan(spec, max_batches, max_rollback_switches)
+        # 发布前先查清各服务“实际生效版本”，规划与实际回退都以它为起点
+        live = self.live_versions()
+        plan = planner.build_plan(
+            spec, max_batches, max_rollback_switches,
+            initial_versions=live)
         with self._lock:
             state = self._snapshot()
             if state["phase"] not in ("idle", "done", "rolled_back", "failed"):
@@ -91,8 +99,8 @@ class Orchestrator:
                 "in_flight": [],
                 "executed_switches": [],
                 "service_history": {
-                    svc["name"]: [svc["initial"]]
-                    for svc in spec["services"]
+                    name: [ver]
+                    for name, ver in plan["initial_versions"].items()
                 },
                 "pause_requested": False,
                 "rollback_requested": False,
@@ -108,14 +116,24 @@ class Orchestrator:
             state = self._snapshot()
             if state["phase"] != "planned":
                 raise ValueError(f"只有 planned 阶段可启动发布，当前 {state['phase']}")
-            # 启动前再次确认两项上限可同时满足（submit_plan 已校验，此处防御）
-            plan = state["plan"]
-            if (plan["total_batches"] > state["limits"]["max_batches"]
-                    or plan["total_switches"]
-                    > state["limits"]["max_rollback_switches"]):
-                raise ValueError("两项上限无法同时满足，拒绝启动发布")
+            # 启动前用“当前实际版本”重新确认双预算仍同时满足；若夹具实际
+            # 版本已不同于受理计划时的起点，旧计划不再可信，要求重新提交。
+            spec = state["spec"]
+            limits = state["limits"]
+            live = self.live_versions()
+            if live != state["plan"]["initial_versions"]:
+                raise ValueError(
+                    f"夹具实际版本 {live} 已不同于受理计划时的起点 "
+                    f"{state['plan']['initial_versions']}，请重新提交计划")
+            plan = planner.build_plan(
+                spec, limits["max_batches"],
+                limits["max_rollback_switches"],
+                initial_versions=live)
             self._update(lambda d: d.update(
-                phase="releasing", started_at=time.time()))
+                plan=plan, phase="releasing",
+                service_history={name: [ver]
+                                 for name, ver in live.items()},
+                started_at=time.time()))
         self._wake_worker()
         return {"ok": True, "message": "发布已启动"}
 
@@ -152,7 +170,7 @@ class Orchestrator:
                 rollback_requested=True, pause_requested=True))
         self._wake_worker()
         return {"ok": True,
-                "message": "已受理回退：停开新批，查清已发操作结果后逆序回退"}
+                "message": "已受理回退：停开新批，查清已发操作结果后从实际状态回退"}
 
     def reset(self):
         with self._lock:
@@ -392,33 +410,28 @@ class Orchestrator:
             self._enter_rollback()
 
     # ---------- 回退 ----------
-    def _build_rollback_batches(self, state):
-        """按已执行批次逆序生成回退批次；每服务沿实际走过的版本反向切。
+    def _plan_rollback_steps(self, state, live, done):
+        """从查明的实际生效状态出发，规划剩余回退步（沿显式有向边）。
 
-        回退目标版本取自 service_history（发布端重启后从对账记录重建的
-        实际轨迹），不依赖夹具是否还保留历史，因此对任意发布进度都成立。
+        返回 steps：尚未执行的回退切换序列，每步形如
+        {"service": name, "to": ver}。done 是已生效回退切换数，用于扣除
+        预算——回退途中发布端重启时，已生效的切换必须计入已用次数，不能
+        因重新规划而重复消耗预算。剩余预算不足即视为失败。
         """
-        history = {name: list(seq)
-                   for name, seq in state["service_history"].items()}
-        # 每个服务当前已前向走到的步数
-        pos = {name: len(seq) - 1 for name, seq in history.items()}
-        groups = {}
-        for sw in state["executed_switches"]:
-            groups.setdefault(sw["batch_index"], []).append(sw)
-        rollback_batches = []
-        for idx in sorted(groups, reverse=True):
-            move = {}
-            for sw in groups[idx]:
-                name = sw["service"]
-                step = pos[name]
-                if step <= 0:
-                    raise ValueError(f"回退轨迹异常：{name} 已无更早版本")
-                move[name] = history[name][step - 1]
-                pos[name] -= 1
-            if move:
-                rollback_batches.append({"services": move,
-                                         "from_forward_batch": idx})
-        return rollback_batches
+        initial = state["plan"]["initial_versions"]
+        if live == initial:
+            return []
+        limit = state["limits"]["max_rollback_switches"]
+        remaining = limit - done
+        if remaining < 0:
+            raise ValueError(f"已回退切换 {done} 次已超过上限 {limit}")
+        path = planner.find_rollback_path(
+            state["spec"], live, initial, remaining)
+        if path is None:
+            raise ValueError(
+                f"从实际状态 {live} 出发，在剩余回退预算 {remaining} 次内"
+                f"找不到沿显式方向回到 {initial} 的兼容路径")
+        return path
 
     def _enter_rollback(self):
         state = self._snapshot()
@@ -426,119 +439,144 @@ class Orchestrator:
             return  # 已发操作尚未查清，不能进入回退
         if state["phase"] == "rolling_back":
             return
+        limit = state["limits"]["max_rollback_switches"]
         try:
-            rb_batches = self._build_rollback_batches(state)
             live = self.live_versions()
-            # 没有任何已生效切换：无需动作，确认当前就是发布前版本即可
-            if not rb_batches:
-                if live != state["plan"]["initial_versions"]:
-                    raise ValueError(
-                        f"无回退动作但实际版本 {live} 不是发布前版本")
-                self._update(lambda d: d.update(
-                    phase="rolled_back",
-                    rollback={"batches": [], "cursor": -1, "in_flight": [],
-                              "switches_done": 0,
-                              "switches_limit": state["limits"]
-                              ["max_rollback_switches"],
-                              "result": {"restored_versions": live,
-                                         "switches_used": 0,
-                                         "within_limit": True,
-                                         "verified": True}}))
-                return
-            # 逐批做全子集兼容校验（回退顺序同样由服务自定）
-            cursor = dict(live)
-            for rb in rb_batches:
-                if not planner.assert_rollback_safety(
-                        state["spec"], rb["services"], cursor):
-                    raise ValueError(
-                        f"回退批次 {rb} 在当前状态 {cursor} 下存在不兼容中间态")
-                cursor.update(rb["services"])
-            total = sum(len(b["services"]) for b in rb_batches)
-            limit = state["limits"]["max_rollback_switches"]
-            if total > limit:
-                raise ValueError(
-                    f"回退需要 {total} 次切换，超过受理上限 {limit}")
+            steps = self._plan_rollback_steps(state, live, 0)
         except Exception as exc:
             self._update(lambda d: d.update(
                 phase="failed", failure=f"回退规划失败: {exc}"))
             return
+        if not steps:
+            # 无需回退动作（实际已是发布前版本）：先落盘回退记录再收尾
+            self._update(lambda d: d.update(
+                phase="rolling_back",
+                rollback={"steps": [], "in_flight": [], "steps_done": [],
+                          "switches_done": 0, "switches_limit": limit,
+                          "start_versions": dict(live), "result": None}))
+            self._finish_rollback(restored=live, switches_used=0, limit=limit)
+            return
         self._update(lambda d: d.update(
             phase="rolling_back",
-            rollback={"batches": rb_batches,
-                      "cursor": -1,
+            rollback={"steps": steps,
                       "in_flight": [],
+                      "steps_done": [],
                       "switches_done": 0,
-                      "switches_limit": state["limits"]
-                      ["max_rollback_switches"],
+                      "switches_limit": limit,
+                      "start_versions": dict(live),
                       "result": None}))
 
     def _tick_rollback(self):
         state = self._snapshot()
         rb = state["rollback"]
-        # 对账在途回退切换
+        limit = rb["switches_limit"]
+
+        # 1) 对账在途回退切换：按“实际版本是否已离开发起时版本”记账。
+        #    这样即使发布端在切换已生效、尚未记账时重启，也不会漏记或
+        #    重复计数；请求丢失（重启）则按原目标补发。
         if rb["in_flight"]:
+            now = time.time()
             still = []
             done = []
+            retry = []
+            exhausted = []
             for item in rb["in_flight"]:
                 try:
-                    actual = request(self.services[item["service"]],
-                                     "GET", "/state", timeout=1.5)["version"]
+                    actual = request(self.services[item["service"]], "GET",
+                                     "/state", timeout=1.5)["version"]
                 except LostResponse:
-                    still.append(item)
-                    continue
-                if actual == item["to"]:
-                    done.append(item)
+                    actual = None
+                if actual is not None and actual != item["from"]:
+                    done.append({**item, "actual": actual})
+                elif now - item["issued_at"] < RETRY_SECONDS:
+                    still.append(item)  # 窗口内：等结果，不补发
+                elif actual is not None and item.get(
+                        "attempts", 0) < MAX_STEP_ATTEMPTS:
+                    # 窗口外仍未生效：按原目标补发一次，刷新计时
+                    retry.append({**item, "issued_at": now,
+                                  "attempts": item.get("attempts", 0) + 1})
+                elif actual is not None:
+                    exhausted.append(item)  # 重试用尽仍未生效
                 else:
-                    still.append(item)
+                    still.append(item)  # 连不上：保留原项，下轮再查
+
+            if exhausted:
+                self._update(lambda d: d.update(
+                    phase="failed",
+                    failure=f"回退切换补发 {MAX_STEP_ATTEMPTS} 次仍未生效: "
+                            f"{[(i['service'], i['to']) for i in exhausted]}"))
+                return
             if done or len(still) != len(rb["in_flight"]):
                 def apply(d):
-                    d["rollback"]["in_flight"] = still
+                    d["rollback"]["in_flight"] = still + retry
                     d["rollback"]["switches_done"] += len(done)
+                    for item in done:
+                        d["rollback"]["steps_done"].append(
+                            {"service": item["service"],
+                             "to": item["actual"]})
                 self._update(apply)
-                if not still:
-                    self._wake_worker()
+            if retry:
+                self._dispatch(-1, [(item["service"], item["to"])
+                                    for item in retry])
             return
 
-        next_cursor = rb["cursor"] + 1
-        if next_cursor >= len(rb["batches"]):
-            self._finish_rollback()
-            return
-        batch = rb["batches"][next_cursor]["services"]
-        # 再次校验本批中间态兼容
+        # 2) 每轮都从实际生效状态重算剩余回退步：中途重启、某步被拒或
+        #    实际状态偏离计划时都以真实状态为准；已用次数继续计入预算。
         live = self.live_versions()
-        if not planner.assert_rollback_safety(state["spec"], batch, live):
+        initial = state["plan"]["initial_versions"]
+        if live == initial:
+            self._finish_rollback(
+                restored=live,
+                switches_used=rb["switches_done"],
+                limit=limit)
+            return
+        try:
+            steps = self._plan_rollback_steps(state, live, rb["switches_done"])
+        except Exception as exc:
+            self._update(lambda d: d.update(
+                phase="failed", failure=f"回退重规划失败: {exc}"))
+            return
+        if not steps:
+            self._finish_rollback(
+                restored=live, switches_used=rb["switches_done"], limit=limit)
+            return
+        step = steps[0]
+        name, ver = step["service"], step["to"]
+        after = dict(live)
+        after[name] = ver
+        edges = [{**e, "_supported": planner._supported(e)}
+                 for e in state["spec"]["calls"]]
+        if not planner.batch_is_safe(live, after, edges):
             self._update(lambda d: d.update(
                 phase="failed",
-                failure=f"回退批次 {next_cursor} 兼容性校验失败: {batch} @ {live}"))
+                failure=f"回退切换 {name}->{ver} 在 {live} 下存在"
+                        "不兼容中间态"))
             return
-        items = [{"service": name, "to": ver,
-                  "rollback_batch": next_cursor, "issued_at": time.time()}
-                 for name, ver in batch.items()]
+        items = [{"service": name, "to": ver, "from": live[name],
+                  "issued_at": time.time()}]
         self._update(lambda d: (
-            d["rollback"].update(cursor=next_cursor, in_flight=items)))
-        self._dispatch(next_cursor, list(batch.items()))
+            d["rollback"].update(steps=steps, in_flight=items)))
+        self._dispatch(-1, [(name, ver)])
 
-    def _finish_rollback(self):
+
+    def _finish_rollback(self, restored, switches_used, limit):
         state = self._snapshot()
         initial = state["plan"]["initial_versions"]
-        live = self.live_versions()
-        if live != initial:
+        if restored != initial:
             self._update(lambda d: d.update(
                 phase="failed",
-                failure=f"回退收尾版本不符: 实际={live} 发布前={initial}"))
+                failure=f"回退收尾版本不符: 实际={restored} 发布前={initial}"))
             return
         verified = self.verify_all()
         if not verified["ok"]:
             self._update(lambda d: d.update(
                 phase="failed", failure=f"回退后兼容性实证失败: {verified}"))
             return
-        switches = state["rollback"]["switches_done"]
-        limit = state["rollback"]["switches_limit"]
         self._update(lambda d: (
             d["rollback"].update(
                 result={"restored_versions": initial,
-                        "switches_used": switches,
-                        "within_limit": switches <= limit,
+                        "switches_used": switches_used,
+                        "within_limit": switches_used <= limit,
                         "verified": True}),
             d.update(phase="rolled_back")))
 

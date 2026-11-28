@@ -251,12 +251,14 @@ def test_http_preflight_and_endpoints():
     finally:
         cluster.stop()
 
-    # 无调用关系的单服务规格（过渡版本）：两跳即可完成
+    # 无调用关系的单服务规格（过渡版本）：两跳即可完成，回退方向必须显式声明
     single = {
         "services": [{"name": "solo", "initial": "1", "target": "3",
                       "allowed_jumps": [
                           {"from": "1", "to": "2"},
-                          {"from": "2", "to": "3"}]}],
+                          {"from": "2", "to": "3"},
+                          {"from": "3", "to": "2"},
+                          {"from": "2", "to": "1"}]}],
         "calls": [],
     }
     solo_cluster = Cluster(single)
@@ -270,10 +272,154 @@ def test_http_preflight_and_endpoints():
         solo_cluster.stop()
 
 
+# --------------------------- 8. 前向切换数高于回退成本仍可发布
+def _forward_heavy_spec():
+    """三服务各走 1->2->3（前向共 6 次切换），但都声明了 2->1 快捷返回。
+    发布完成态回到 1 只需每服务一次 3->1；批内任意部分生效状态也都能在
+    3 次内返回，因此回退上限 3 < 前向切换数 6 仍然可发布。"""
+    jumps = [
+        {"from": "1", "to": "2"},
+        {"from": "2", "to": "3"},
+        {"from": "3", "to": "1"},
+        {"from": "2", "to": "1"},
+    ]
+    return {
+        "services": [
+            {"name": n, "initial": "1", "target": "3",
+             "allowed_jumps": [dict(j) for j in jumps]}
+            for n in ("a", "b", "c")
+        ],
+        "calls": [],
+    }
+
+
+@case("8. 双预算解耦：前向切换 6 次 > 回退上限 3，仍可发布并在限额内回退")
+def test_forward_cost_above_rollback_cost():
+    spec = _forward_heavy_spec()
+    plan = planner.build_plan(spec, max_batches=2, max_rollback_switches=3)
+    # 前向切换数（6）高于回退切换上限（3）：两个预算互相独立
+    assert plan["total_switches"] == 6, plan
+    assert plan["total_switches"] > 3
+    # 但每个可能部分生效状态与完成态，都能在 3 次有向切换内回到发布前版本
+    initial = plan["initial_versions"]
+    names = list(initial)
+    assert planner.find_rollback_path(
+        spec, plan["target_versions"], initial, 3) is not None
+    # 收紧回退上限到 2 必须拒绝（完成态 3 次切换：每个服务各 3->1）
+    try:
+        planner.build_plan(spec, max_batches=2, max_rollback_switches=2)
+    except planner.PlanError:
+        pass
+    else:
+        raise AssertionError("回退上限 2 本应不可行却通过了")
+
+    # 端到端：发布 -> 完成后回退，实际回退切换 3 次，未超过上限
+    cluster = Cluster(spec)
+    try:
+        cluster.api("POST", "/plan", {
+            "spec": spec, "max_batches": 2, "max_rollback_switches": 3})
+        cluster.api("POST", "/start")
+        status = cluster.wait_phase("done")
+        assert status["live_versions"] == {"a": "3", "b": "3", "c": "3"}
+        cluster.api("POST", "/rollback")
+        status = cluster.wait_phase("rolled_back")
+        assert status["live_versions"] == {"a": "1", "b": "1", "c": "1"}
+        result = status["rollback"]["result"]
+        assert result["within_limit"] and result["verified"], result
+        assert result["switches_used"] <= 3, result
+        assert cluster.api("GET", "/verify")["ok"]
+    finally:
+        cluster.stop()
+
+
+# --------------------- 9. 批尾可退但批内某步回退超限 -> 拒绝
+def _partial_over_limit_spec():
+    """batch={a:2,b:2} 的终态 (2,2) 只需 3 次有向切换即可回到 (1,1)；
+    但批内部分生效状态 (1,2) 回到 (1,1) 需要先 b:2->3->1（两次）再
+    a 不动……实际最短 4 次，超过上限 3。批尾可退不代表批内可退。"""
+    return {
+        "services": [
+            {"name": "a", "initial": "1", "target": "2",
+             "allowed_jumps": [{"from": "1", "to": "2"},
+                               {"from": "2", "to": "1"}]},
+            {"name": "b", "initial": "1", "target": "2",
+             "allowed_jumps": [{"from": "1", "to": "2"},
+                               {"from": "2", "to": "3"},
+                               {"from": "3", "to": "1"}]},
+        ],
+        "calls": [{
+            "caller": "a", "callee": "b",
+            "supported_pairs": [
+                {"caller": c, "callee": d} for c, d in
+                [("1", "1"), ("1", "2"), ("2", "1"), ("2", "2"),
+                 ("2", "3"), ("3", "1"), ("3", "2")]],
+        }],
+    }
+
+
+@case("9. 批尾可退但批内某步超限：拆批后可行、单批被拒绝")
+def test_batch_tail_ok_but_partial_over_limit():
+    spec = _partial_over_limit_spec()
+    initial = {"a": "1", "b": "1"}
+    # 批尾 (2,2) 在 3 次内可退回 (1,1)
+    assert planner.find_rollback_path(
+        spec, {"a": "2", "b": "2"}, initial, 3) is not None
+    # 批内部分生效态 (1,2) 在 3 次内无路可回，需要 4 次
+    assert planner.find_rollback_path(
+        spec, {"a": "1", "b": "2"}, initial, 3) is None
+    assert planner.find_rollback_path(
+        spec, {"a": "1", "b": "2"}, initial, 4) is not None
+    # 只允许 1 批时，唯一安排 {a:2,b:2} 含不可回的中间态 -> 拒绝
+    try:
+        planner.build_plan(spec, max_batches=1, max_rollback_switches=3)
+    except planner.PlanError:
+        pass
+    else:
+        raise AssertionError("单批含中间态超限，本应被拒绝")
+    # 批数上限放宽到 2 后，规划器换一种批次安排（拆成两个单服务批），
+    # 每个可能部分生效状态都可在限额内回退 -> 接受
+    plan = planner.build_plan(spec, max_batches=2, max_rollback_switches=3)
+    assert plan["total_batches"] == 2
+    assert all(len(b["services"]) == 1 for b in plan["batches"]), plan
+
+    # HTTP 入口：单批上限直接 409；拆批方案可执行并能在限额内回退
+    cluster = Cluster(spec)
+    try:
+        rejected = False
+        try:
+            cluster.api("POST", "/plan", {
+                "spec": spec, "max_batches": 1,
+                "max_rollback_switches": 3})
+        except ServiceError as exc:
+            rejected = exc.status == 409
+        assert rejected, "批内某步超限的单批计划本应被拒绝"
+        assert cluster.api("GET", "/status")["phase"] == "idle"
+        cluster.api("POST", "/plan", {
+            "spec": spec, "max_batches": 2, "max_rollback_switches": 3})
+        cluster.api("POST", "/start")
+        status = cluster.wait_phase("done")
+        assert status["live_versions"] == {"a": "2", "b": "2"}
+        cluster.api("POST", "/rollback")
+        status = cluster.wait_phase("rolled_back")
+        assert status["live_versions"] == {"a": "1", "b": "1"}
+        result = status["rollback"]["result"]
+        assert result["within_limit"] and result["verified"], result
+        assert result["switches_used"] <= 3
+        # 回退可以走前向未走过的过渡版本：b 经 2->3->1 返回
+        steps = [(s["service"], s["to"])
+                 for s in status["rollback"]["steps_done"]]
+        assert ("b", "3") in steps, steps
+        assert status["rollback"]["switches_done"] == len(steps)
+    finally:
+        cluster.stop()
+
+
 CASES = [test_planner, test_full_release_and_rollback,
          test_pause_resume_restart, test_lost_response_and_partial_rollback,
          test_partial_batch_rollback, test_rollback_survives_restart,
-         test_http_preflight_and_endpoints]
+         test_http_preflight_and_endpoints,
+         test_forward_cost_above_rollback_cost,
+         test_batch_tail_ok_but_partial_over_limit]
 
 
 def main():

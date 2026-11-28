@@ -25,14 +25,13 @@ class Fixture:
     def __init__(self, config):
         self.name = config["name"]
         self.port = int(config["port"])
+        # 只接受 allowed_jumps 显式声明的有向跳转：发布与回退都不允许
+        # 隐式反向走边，回退所需的返回方向必须由规格显式声明。
         self.allowed = set()
+        self.neighbors = {}
         for jump in config.get("allowed_jumps", []):
             self.allowed.add((jump["from"], jump["to"]))
-        # 无向邻接：前向发布走有向边，回退沿已走路径反向（同一跳的逆边）
-        self.neighbors = {}
-        for src, dst in self.allowed:
-            self.neighbors.setdefault(src, set()).add(dst)
-            self.neighbors.setdefault(dst, set()).add(src)
+            self.neighbors.setdefault(jump["from"], set()).add(jump["to"])
         self.peers = dict(config.get("peers", {}))
         self.edges = list(config.get("calls", []))
         self.switch_delay = float(config.get("switch_delay", 0.0))
