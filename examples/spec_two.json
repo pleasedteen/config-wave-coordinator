@@ -1,0 +1,31 @@
+{
+  "services": [
+    {
+      "name": "x",
+      "initial": "1.0.0",
+      "target": "2.0.0",
+      "allowed_jumps": [
+        {"from": "1.0.0", "to": "2.0.0"}
+      ]
+    },
+    {
+      "name": "y",
+      "initial": "1.0.0",
+      "target": "2.0.0",
+      "allowed_jumps": [
+        {"from": "1.0.0", "to": "2.0.0"}
+      ]
+    }
+  ],
+  "calls": [
+    {
+      "caller": "x",
+      "callee": "y",
+      "supported_pairs": [
+        {"caller": "1.0.0", "callee": "1.0.0"},
+        {"caller": "1.0.0", "callee": "2.0.0"},
+        {"caller": "2.0.0", "callee": "2.0.0"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+{
+  "services": [
+    {
+      "name": "a",
+      "initial": "1.0.0",
+      "target": "3.0.0",
+      "allowed_jumps": [
+        {"from": "1.0.0", "to": "2.0.0"},
+        {"from": "2.0.0", "to": "3.0.0"}
+      ]
+    },
+    {
+      "name": "b",
+      "initial": "1.0.0",
+      "target": "3.0.0",
+      "allowed_jumps": [
+        {"from": "1.0.0", "to": "2.0.0"},
+        {"from": "2.0.0", "to": "3.0.0"}
+      ]
+    },
+    {
+      "name": "c",
+      "initial": "1.0.0",
+      "target": "3.0.0",
+      "allowed_jumps": [
+        {"from": "1.0.0", "to": "2.0.0"},
+        {"from": "2.0.0", "to": "3.0.0"}
+      ]
+    }
+  ],
+  "calls": [
+    {
+      "caller": "a",
+      "callee": "b",
+      "supported_pairs": [
+        {"caller": "1.0.0", "callee": "1.0.0"},
+        {"caller": "2.0.0", "callee": "1.0.0"},
+        {"caller": "2.0.0", "callee": "2.0.0"},
+        {"caller": "2.0.0", "callee": "3.0.0"},
+        {"caller": "3.0.0", "callee": "2.0.0"},
+        {"caller": "3.0.0", "callee": "3.0.0"}
+      ]
+    },
+    {
+      "caller": "b",
+      "callee": "c",
+      "supported_pairs": [
+        {"caller": "1.0.0", "callee": "1.0.0"},
+        {"caller": "1.0.0", "callee": "2.0.0"},
+        {"caller": "2.0.0", "callee": "1.0.0"},
+        {"caller": "2.0.0", "callee": "2.0.0"},
+        {"caller": "3.0.0", "callee": "2.0.0"},
+        {"caller": "3.0.0", "callee": "3.0.0"}
+      ]
+    }
+  ]
+}
